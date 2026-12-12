@@ -12,22 +12,29 @@
     <!-- Google Fonts: Inter + JetBrains Mono -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
 
     <title>Auron · Vehicle AI</title>
 
-    <!-- Dark mode: respect system preference before React loads (prevents flash) -->
-    <script>
-      (function() {
-        const theme = localStorage.getItem('theme');
-        if (theme === 'dark' || (!theme && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
-          document.documentElement.classList.add('dark');
-        }
-      })();
-    </script>
   </head>
   <body>
     <div id="root"></div>
+    <div id="boot-recovery" hidden style="background:#050505;color:white;padding:2rem;font-family:system-ui">
+      Auron could not finish loading. <button onclick="location.reload()">Reload page</button>
+    </div>
+    <script>
+      setTimeout(function () {
+        var root = document.getElementById('root');
+        if (!root.firstElementChild) {
+          var recovery = document.getElementById('boot-recovery');
+          recovery.hidden = false;
+          var observer = new MutationObserver(function () {
+            if (root.firstElementChild) { recovery.hidden = true; observer.disconnect(); }
+          });
+          observer.observe(root, { childList: true });
+        }
+      }, 15000);
+    </script>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

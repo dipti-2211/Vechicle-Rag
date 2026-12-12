@@ -77,11 +77,11 @@ def _parse_conditions(where_str: str, params: list) -> Tuple[list, list]:
     parts = re.split(r"\s+AND\s+", where_str.strip(), flags=re.IGNORECASE)
     for part in parts:
         part = part.strip()
-        m = re.match(r"(\w+(?:\.\w+)?)\s*=\s*\?", part)
-        if m:
-            col = m.group(1).split(".")[-1]  # strip table alias
-            val = remaining.pop(0) if remaining else None
-            conditions.append((col, val))
+        m = re.fullmatch(r"(\w+(?:\.\w+)?)\s*=\s*\?", part)
+        if not m or not remaining:
+            raise ValueError("Unsupported database filter.")
+        col = m.group(1).split(".")[-1]
+        conditions.append((col, remaining.pop(0)))
 
     return conditions, remaining
 
@@ -218,10 +218,12 @@ class SupabaseDatabase:
         client = self._client
 
         def _do():
+            if table == "document_chunks" and isinstance(data.get("metadata"), str):
+                data["metadata"] = json.loads(data["metadata"])
             return client.table(table).insert(data).execute()
 
         await self._run(_do)
-        logger.debug("INSERT into %s: %s", table, {k: str(v)[:40] for k, v in data.items()})
+        logger.debug("INSERT into %s", table)
 
     # ── UPDATE ───────────────────────────────────────────────────────────────
 
@@ -248,6 +250,8 @@ class SupabaseDatabase:
         client = self._client
 
         def _do():
+            if table == "document_chunks" and isinstance(data.get("metadata"), str):
+                data["metadata"] = json.loads(data["metadata"])
             qb = client.table(table).update(data)
             for col, val in conditions:
                 qb = qb.eq(col, val)
@@ -323,7 +327,7 @@ class SupabaseDatabase:
 
         client = self._client
 
-        def _do():
+        def _page(offset):
             qb = client.table(table).select(cols_str)
             for col, val in conditions:
                 if val is None:
@@ -334,19 +338,20 @@ class SupabaseDatabase:
                 qb = qb.order(order_col, desc=order_desc)
             if limit:
                 qb = qb.limit(limit)
+            else:
+                if not order_col:
+                    qb = qb.order("id")
+                elif order_col != "id":
+                    qb = qb.order("id")
+                qb = qb.range(offset, offset + 199)
             return qb.execute()
 
-        try:
-            result = await self._run(_do)
-            return result.data or []
-        except PostgRESTAPIError as e:
-            # Gracefully handle Postgres errors (e.g. invalid UUID syntax on a
-            # typed uuid column). Return empty list so callers see "no rows".
-            logger.warning(
-                "SupabaseDatabase SELECT error (table=%s): %s — returning []",
-                table, str(e)[:200],
-            )
-            return []
+        rows = []
+        while True:
+            page = await self._run(lambda: _page(len(rows)))
+            rows.extend(page.data)
+            if limit or len(page.data) < 200:
+                return rows
 
     async def _fetch_count(self, query: str, params: list) -> List[dict]:
         """Handle SELECT COUNT(*) queries using PostgREST count."""
@@ -371,15 +376,8 @@ class SupabaseDatabase:
                     qb = qb.eq(col, val)
             return qb.execute()
 
-        try:
-            result = await self._run(_do)
-            count = result.count if result.count is not None else 0
-        except PostgRESTAPIError as e:
-            logger.warning(
-                "SupabaseDatabase COUNT returned API error (table=%s): %s — returning 0",
-                table, str(e)[:200],
-            )
-            count = 0
+        result = await self._run(_do)
+        count = result.count or 0
 
         # Return in both "count" and named alias forms (e.g. "total", "ready", "error")
         # The services use various aliases — we return all common ones.

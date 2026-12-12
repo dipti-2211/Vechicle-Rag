@@ -1,33 +1,4 @@
-"""
-Vehicle Intelligence Assistant — Backend Auth Dependency
-
-Verifies Supabase JWT tokens on incoming requests and extracts the
-authenticated user's UUID (the `sub` claim).
-
-Security model:
-  - The frontend sends `Authorization: Bearer <supabase_access_token>` on every request.
-  - This module verifies the JWT signature using Supabase's public JWKS endpoint:
-      {SUPABASE_URL}/auth/v1/.well-known/jwks.json
-  - The JWKS client is cached (module-level lru_cache) so the public keys are
-    fetched at most once per process lifetime, not on every request.
-  - Supported algorithms: ES256, RS256, HS256 — works regardless of which
-    signing algorithm the Supabase project is configured with.
-  - The `sub` claim of a verified token is the user's UUID in auth.users.
-  - All routes use `current_user = Depends(get_current_user)` to get the current user.
-  - `require_user` raises HTTP 401 if no valid JWT was provided.
-
-The service role key is NOT used here — it stays in config for DB operations.
-
-Why JWKS instead of a static secret?
-  Supabase projects can be configured with either:
-    * HS256 — symmetric, signed with the raw JWT secret string.
-    * ES256 / RS256 — asymmetric, signed with a private key Supabase controls;
-      the public verification key is published at the JWKS endpoint.
-  Verifying against a static HS256 secret fails with "The specified alg value
-  is not allowed" for asymmetric tokens. Fetching keys from JWKS works for all
-  three algorithms transparently.
-"""
-
+"""Verify authenticated Supabase access tokens against the configured project."""
 import logging
 from functools import lru_cache
 from typing import NamedTuple, Optional
@@ -74,16 +45,14 @@ def _get_jwks_client(jwks_url: str) -> PyJWKClient:
         A configured PyJWKClient instance.
     """
     logger.info("Initialising PyJWKClient for JWKS URL: %s", jwks_url)
-    return PyJWKClient(jwks_url, cache_keys=True)
+    return PyJWKClient(jwks_url, timeout=5)
 
 
 def get_current_user(request: Request) -> CurrentUser:
     """
     Extract and verify the Supabase JWT from the Authorization header.
 
-    Verification is performed against Supabase's public JWKS endpoint so that
-    both symmetric (HS256) and asymmetric (ES256, RS256) projects work without
-    any additional configuration.
+    Asymmetric tokens use project JWKS. Legacy HS256 requires its configured signing secret.
 
     Returns a CurrentUser(user_id, is_anonymous) namedtuple.
     user_id is None (and is_anonymous is False) when:
@@ -115,18 +84,16 @@ def get_current_user(request: Request) -> CurrentUser:
     jwks_url = f"{settings.supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json"
 
     try:
-        jwks_client = _get_jwks_client(jwks_url)
-
-        # Fetch the matching public key for this specific token's `kid` header.
-        signing_key = jwks_client.get_signing_key_from_jwt(token)
-
-        payload = jwt.decode(
-            token,
-            signing_key,
-            algorithms=["ES256", "RS256", "HS256"],
-            options={"verify_aud": False},  # Supabase tokens use 'authenticated' audience
-        )
-
+        alg = jwt.get_unverified_header(token).get('alg')
+        if alg == 'HS256' and settings.supabase_jwt_secret:
+            key = settings.supabase_jwt_secret
+        elif alg in ('RS256', 'ES256'):
+            key = _get_jwks_client(jwks_url).get_signing_key_from_jwt(token).key
+        else:
+            raise jwt.InvalidTokenError()
+        payload = jwt.decode(token, key, algorithms=[alg], audience='authenticated',
+                             issuer=settings.supabase_url.rstrip('/') + '/auth/v1',
+                             options={'require': ['sub', 'exp', 'aud', 'iss']})
         user_id: Optional[str] = payload.get("sub")
         is_anonymous: bool = bool(payload.get("is_anonymous", False))
 
@@ -134,16 +101,17 @@ def get_current_user(request: Request) -> CurrentUser:
             logger.debug("JWT verified but 'sub' claim is missing")
             return CurrentUser(user_id=None, is_anonymous=False)
 
+        logger.debug("jwt_verified")
         return CurrentUser(user_id=user_id, is_anonymous=is_anonymous)
 
     except jwt.ExpiredSignatureError:
         logger.debug("JWT token expired")
         return CurrentUser(user_id=None, is_anonymous=False)
     except jwt.InvalidTokenError as e:
-        logger.debug("Invalid JWT token: %s", e)
+        logger.info("jwt_rejected")
         return CurrentUser(user_id=None, is_anonymous=False)
     except Exception as e:
-        logger.warning("JWT verification error: %s", e)
+        logger.warning("JWT verification error: %s", type(e).__name__)
         return CurrentUser(user_id=None, is_anonymous=False)
 
 

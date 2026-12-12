@@ -5,9 +5,13 @@ Configures Python's built-in logging with structured JSON output
 for production and human-readable output for development.
 """
 
+from contextvars import ContextVar
 import logging
 import sys
 from datetime import datetime, timezone
+
+
+request_id_context = ContextVar("request_id", default=None)
 
 
 class JSONFormatter(logging.Formatter):
@@ -20,15 +24,14 @@ class JSONFormatter(logging.Formatter):
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": record.msg if isinstance(record.msg, str) and record.msg.isidentifier() else record.funcName,
             "module": record.module,
             "function": record.funcName,
             "line": record.lineno,
         }
 
-        if record.exc_info and record.exc_info[0] is not None:
-            log_entry["exception"] = self.formatException(record.exc_info)
-
+        if request_id_context.get():
+            log_entry["request_id"] = request_id_context.get()
         if hasattr(record, "extra_data"):
             log_entry["data"] = record.extra_data
 
@@ -77,10 +80,7 @@ def setup_logging(debug: bool = True) -> None:
     handler = logging.StreamHandler(sys.stdout)
     handler.setLevel(level)
 
-    if debug:
-        handler.setFormatter(DevFormatter())
-    else:
-        handler.setFormatter(JSONFormatter())
+    handler.setFormatter(JSONFormatter())
 
     root_logger.addHandler(handler)
 

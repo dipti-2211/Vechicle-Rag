@@ -37,6 +37,7 @@ export default class ErrorBoundary extends Component {
       return this.props.children;
     }
 
+    if ('fallback' in this.props) return this.props.fallback
     const isDev = import.meta.env.DEV;
 
     return (

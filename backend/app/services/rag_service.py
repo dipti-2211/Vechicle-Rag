@@ -16,20 +16,14 @@ import json
 import logging
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
-from google import genai
+from time import monotonic
+from contextlib import aclosing
+from app.services.gemini import client, classify, UpstreamError, start_generation
 from google.genai import types
-from google.genai.errors import ClientError
-
-# User-friendly message when Gemini quota is exhausted
-QUOTA_ERROR_MSG = (
-    "Gemini API quota exceeded. The free-tier request limit has been reached. "
-    "Please try again later or provide a different API key with available quota."
-)
-
 from app.config import get_settings
 from app.models.schemas import SourceCitation
 from app.prompts.templates import VEHICLE_ASSISTANT_SYSTEM_PROMPT, build_rag_prompt
-from app.services.vector_store import VectorStore
+from app.services.vector_store import get_vector_store
 
 logger = logging.getLogger(__name__)
 
@@ -44,27 +38,13 @@ class RagService:
 
     def __init__(self) -> None:
         self.settings = get_settings()
-        self._vector_store: Optional[VectorStore] = None
-        self._gemini_client: Optional[genai.Client] = None
 
-    # ── Lazy initialization ───────────────────────────────────────────
-
-    def _get_vector_store(self) -> VectorStore:
-        """Lazy-load the VectorStore (loads embedding model on first call)."""
-        if self._vector_store is None:
-            self._vector_store = VectorStore()
-        return self._vector_store
-
-    def _get_gemini_client(self) -> genai.Client:
-        """Lazy-load the Gemini client."""
-        if self._gemini_client is None:
-            api_key = self.settings.gemini_api_key
-            if not api_key:
-                raise ValueError(
-                    "GEMINI_API_KEY is not set. Add it to your .env file to use the chat feature."
-                )
-            self._gemini_client = genai.Client(api_key=api_key)
-        return self._gemini_client
+    async def _retrieve(self, question, document_ids, user_id):
+        start = monotonic()
+        store = await asyncio.to_thread(get_vector_store)
+        chunks = await store.search(question, self.settings.top_k_results, document_ids, user_id)
+        logger.info('retrieval_complete', extra={'extra_data': {'duration_ms': round((monotonic()-start)*1000), 'chunks': len(chunks)}})
+        return chunks
 
     # ── Main pipeline ─────────────────────────────────────────────────
 
@@ -89,25 +69,7 @@ class RagService:
         Returns:
             (answer_text, source_citations) tuple.
         """
-        logger.info("RAG pipeline starting for question: '%s'", question[:80])
-
-        # ── Step 1: Retrieve ───────────────────────────────────────────────
-        vector_store = self._get_vector_store()
-        top_k = self.settings.top_k_results
-        chunks = vector_store.search(
-            question, top_k=top_k, document_ids=document_ids, user_id=user_id
-        )
-        if document_ids:
-            logger.info(
-                "Retrieved %d chunks scoped to %d document(s) for user=%s.",
-                len(chunks),
-                len(document_ids),
-                user_id or "anon",
-            )
-        else:
-            logger.info(
-                "Retrieved %d chunks for user=%s.", len(chunks), user_id or "anon"
-            )
+        chunks = await self._retrieve(question, document_ids, user_id)
 
         # ── Step 2: Build sources for citation ───────────────────────
         sources = self._build_citations(chunks)
@@ -151,11 +113,7 @@ class RagService:
             SSE-formatted strings (each ending with double newline).
         """
         # ── Step 1: Retrieve ──────────────────────────────────────────────────
-        vector_store = self._get_vector_store()
-        chunks = vector_store.search(
-            question, top_k=self.settings.top_k_results, document_ids=document_ids,
-            user_id=user_id
-        )
+        chunks = await self._retrieve(question, document_ids, user_id)
         sources = self._build_citations(chunks)
 
         # ── Step 2: Build prompt ──────────────────────────────────────
@@ -234,115 +192,52 @@ class RagService:
         )
         return contents
 
-    async def _call_gemini(
-        self,
-        prompt: str,
-        conversation_history: Optional[List[Dict[str, str]]] = None,
-    ) -> str:
-        """
-        Call the Gemini API and return the response text.
-        Runs the synchronous SDK in a thread pool to avoid blocking the event loop.
+    def _generation_args(self, prompt, history):
+        return dict(model=self.settings.gemini_llm_model, contents=self._build_gemini_contents(prompt, history),
+                    config=types.GenerateContentConfig(system_instruction=VEHICLE_ASSISTANT_SYSTEM_PROMPT,
+                                                       temperature=0.2, max_output_tokens=2048))
 
-        Raises:
-            RuntimeError: With a user-friendly message if quota is exceeded (429)
-                          or if Gemini returns an error.
-            ValueError: If the API key is not configured.
-        """
+    async def _call_gemini(self, prompt, history):
+        start = monotonic()
         try:
-            client = self._get_gemini_client()
-            model_name = self.settings.gemini_llm_model
-            contents = self._build_gemini_contents(prompt, conversation_history)
-            config = types.GenerateContentConfig(
-                system_instruction=VEHICLE_ASSISTANT_SYSTEM_PROMPT,
-                temperature=0.2,
-                max_output_tokens=2048,
-            )
-
-            # Run the synchronous Gemini SDK call in a thread pool
-            # so we don't block the async event loop.
-            loop = asyncio.get_running_loop()
-            response = await loop.run_in_executor(
-                None,
-                lambda: client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=config,
-                ),
-            )
-
-            answer = response.text
-            if not answer:
-                raise RuntimeError("Gemini returned an empty response.")
-            return answer.strip()
-
-        except ClientError as e:
-            err_str = str(e)
-            if "429" in err_str:
-                logger.warning("Gemini quota exceeded (429): %s", e)
-                raise RuntimeError(QUOTA_ERROR_MSG)
-            logger.error("Gemini client error: %s", e)
-            raise RuntimeError(f"Gemini API error: {e}") from e
-
-        except ValueError as e:
-            # API key not configured
-            logger.error("Gemini configuration error: %s", e)
+            response = await asyncio.wait_for(start_generation(lambda: client().aio.models.generate_content(**self._generation_args(prompt, history))), 90)
+            if not response.text:
+                raise UpstreamError('Gemini returned an empty answer.', 502)
+            return response.text.strip()
+        except UpstreamError:
             raise
+        except Exception as exc:
+            raise classify(exc) from None
+        finally:
+            logger.info('generation_end', extra={'extra_data': {'duration_ms': round((monotonic()-start)*1000)}})
 
-        except Exception as e:
-            logger.error("Gemini API call failed: %s", e)
-            raise RuntimeError(f"Failed to generate answer: {e}") from e
-
-    async def _call_gemini_stream(
-        self,
-        prompt: str,
-        conversation_history: Optional[List[Dict[str, str]]] = None,
-    ) -> AsyncGenerator[str, None]:
-        """
-        Async generator that streams Gemini response tokens.
-
-        Yields:
-            Raw text tokens from Gemini's streaming API.
-        """
+    async def _call_gemini_stream(self, prompt, history):
+        start = monotonic()
+        first = True
         try:
-            client = self._get_gemini_client()
-            model_name = self.settings.gemini_llm_model
-            contents = self._build_gemini_contents(prompt, conversation_history)
-            config = types.GenerateContentConfig(
-                system_instruction=VEHICLE_ASSISTANT_SYSTEM_PROMPT,
-                temperature=0.2,
-                max_output_tokens=2048,
-            )
-
-            # Gemini's generate_content_stream is synchronous — run in thread pool
-            loop = asyncio.get_running_loop()
-            response_iter = await loop.run_in_executor(
-                None,
-                lambda: client.models.generate_content_stream(
-                    model=model_name,
-                    contents=contents,
-                    config=config,
-                ),
-            )
-
-            for chunk in response_iter:
-                token = chunk.text
-                if token:
-                    yield token
-                    # Yield control back to event loop between chunks
-                    await asyncio.sleep(0)
-
-        except ClientError as e:
-            err_str = str(e)
-            if "429" in err_str:
-                logger.warning("Gemini quota exceeded (429) in stream: %s", e)
-                raise RuntimeError(QUOTA_ERROR_MSG)
-            logger.error("Gemini stream client error: %s", e)
-            raise RuntimeError(f"Gemini API error: {e}") from e
-
-        except ValueError as e:
-            logger.error("Gemini stream config error: %s", e)
+            async with asyncio.timeout(90):
+                stream = await asyncio.wait_for(start_generation(lambda: client().aio.models.generate_content_stream(**self._generation_args(prompt, history))), 20)
+                async with aclosing(stream):
+                    while True:
+                        try:
+                            chunk = await asyncio.wait_for(anext(stream), 35)
+                        except StopAsyncIteration:
+                            break
+                        except TimeoutError:
+                            raise UpstreamError('Gemini stream inactivity timeout.', 504) from None
+                        if chunk.text:
+                            if first:
+                                logger.info('first_token', extra={'extra_data': {'duration_ms': round((monotonic()-start)*1000)}})
+                                first = False
+                            yield chunk.text
+                if first:
+                    raise UpstreamError('Gemini returned an empty answer.', 502)
+        except (asyncio.CancelledError, GeneratorExit):
+            logger.info('stream_cancelled')
             raise
-
-        except Exception as e:
-            logger.error("Gemini stream failed: %s", e)
-            raise RuntimeError(f"Streaming failed: {e}") from e
+        except UpstreamError:
+            raise
+        except Exception as exc:
+            raise classify(exc) from None
+        finally:
+            logger.info('stream_end', extra={'extra_data': {'duration_ms': round((monotonic()-start)*1000)}})

@@ -80,8 +80,6 @@ def upload_file_to_storage(
     storage_path = f"{document_id}/{original_filename}"
 
     try:
-        with open(file_path, "rb") as f:
-            file_bytes = f.read()
 
         ext = Path(original_filename).suffix.lower()
         content_types = {
@@ -95,7 +93,7 @@ def upload_file_to_storage(
 
         client.storage.from_(bucket).upload(
             path=storage_path,
-            file=file_bytes,
+            file=Path(file_path),
             file_options={"content-type": content_type},
         )
         logger.info(
@@ -136,3 +134,15 @@ def delete_file_from_storage(storage_path: str) -> bool:
             "Failed to delete %s from Supabase Storage: %s", storage_path, e
         )
         return False
+
+
+def restore_original(document_id, storage_path, destination):
+    """Fetch an original only from the owning document's storage prefix."""
+    if not storage_path or storage_path.split('/')[:-1] != [document_id]:
+        raise ValueError('Invalid document storage reference.')
+    client = get_supabase_client()
+    data = client.storage.from_(get_settings().supabase_storage_bucket).download(storage_path)
+    destination = Path(destination)
+    pending = destination.with_suffix(".recovering")
+    pending.write_bytes(data)
+    pending.replace(destination)

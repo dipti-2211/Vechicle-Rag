@@ -1,21 +1,25 @@
-import { Suspense, lazy } from 'react'
+import ErrorBoundary from '../ErrorBoundary'
+import { Suspense, lazy, useEffect, useState } from 'react'
 
 const Spline = lazy(() => import('@splinetool/react-spline'))
 
 /**
- * Lazy-loaded Spline 3D scene with a spinner fallback.
+ * Keep optional WebGL content inside its own failure boundary.
  * @param {{ scene: string, className?: string }} props
  */
 export function SplineScene({ scene, className }) {
+  const [state, setState] = useState('loading')
+  useEffect(() => {
+    if (state !== 'loading') return
+    const timeout = setTimeout(() => setState('unavailable'), 20000)
+    return () => clearTimeout(timeout)
+  }, [state])
+  if (typeof WebGL2RenderingContext === 'undefined' || state === 'unavailable') return null
   return (
-    <Suspense
-      fallback={
-        <div className="w-full h-full flex items-center justify-center">
-          <div className="w-10 h-10 border-4 border-white/20 border-t-white rounded-full animate-spin" />
-        </div>
-      }
-    >
-      <Spline scene={scene} className={className} />
-    </Suspense>
+    <ErrorBoundary fallback={null}>
+      <Suspense fallback={null}>
+        <Spline scene={scene} className={className} onLoad={() => setState('ready')} />
+      </Suspense>
+    </ErrorBoundary>
   )
 }

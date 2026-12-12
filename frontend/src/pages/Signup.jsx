@@ -66,7 +66,7 @@ function OrDivider() {
 // ── Component ─────────────────────────────────────────────────────────────────
 export default function Signup() {
   const navigate = useNavigate()
-  const { signUp, signInWithGoogle, signInAnonymously } = useAuth()
+  const { loading: resolvingSession, signUp, signInWithGoogle, signInAnonymously } = useAuth()
 
   const [email, setEmail]       = useState('')
   const [password, setPassword] = useState('')
@@ -77,7 +77,7 @@ export default function Signup() {
   const [googleLoading, setGoogleLoading] = useState(false)
   const [anonLoading, setAnonLoading]     = useState(false)
 
-  const anyLoading = loading || googleLoading || anonLoading
+  const anyLoading = resolvingSession || loading || googleLoading || anonLoading
 
   // ── Email + password signup ───────────────────────────────────────
   const handleSubmit = async (e) => {

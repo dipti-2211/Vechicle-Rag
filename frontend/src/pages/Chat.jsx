@@ -9,7 +9,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import toast from 'react-hot-toast';
 import api, { API_BASE_URL } from '../api/axios';
-import { supabase } from '../lib/supabase';
+import { boundedSession } from '../lib/supabase';
 import { PromptBox } from '../components/ui/chatgpt-prompt-input';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -252,9 +252,20 @@ export default function Chat() {
   };
 
   // ── Send ──────────────────────────────────────────────────
+  const activeRequest = useRef(null)
+  useEffect(() => () => activeRequest.current?.abort(), [])
   const sendMessage = async (directMsg) => {
     const q = (directMsg ?? question).trim();
-    if (!q || isSending) return;
+    if (!q || activeRequest.current) return;
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    let timer;
+    let saved = false;
+    const armTimeout = (ms) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(), ms);
+    };
+    armTimeout(90000);
 
     setQuestion('');
     setIsSending(true);
@@ -273,15 +284,17 @@ export default function Chat() {
     try {
       // Build Authorization header — the streaming endpoint uses the same JWT auth
       // as all other endpoints, but fetch() doesn't go through the axios interceptor.
-      const { data: { session: streamSession } } = await supabase.auth.getSession()
+      const { data: { session: streamSession } } = await boundedSession()
       const authHeader = streamSession?.access_token
         ? { 'Authorization': `Bearer ${streamSession.access_token}` }
         : {}
 
       const response = await fetch(`${API_BASE_URL}/api/chat/stream`, {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json', ...authHeader },
         body: JSON.stringify({
+          request_id: crypto.randomUUID(),
           question: q,
           conversation_id: activeConvId,
           document_ids: selectedDocIds.length > 0 ? selectedDocIds : undefined,
@@ -294,6 +307,7 @@ export default function Chat() {
       let buffer    = '';
 
       while (true) {
+        armTimeout(90000);
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
@@ -318,6 +332,7 @@ export default function Chat() {
                 : m
             ));
           } else if (payload.saved) {
+            saved = true;
             streamedConvId = payload.conversation_id;
             setMessages(prev => prev.map(m =>
               m.id === tempAsstMsgId
@@ -328,43 +343,22 @@ export default function Chat() {
             ));
             if (!activeConvId) {
               setActiveConvId(streamedConvId);
-              const convsRes = await api.get('/api/chat/conversations');
-              setConversations(convsRes.data.conversations ?? []);
+              api.get('/api/chat/conversations').then(res => setConversations(res.data.conversations ?? []))
+                .catch(() => toast.error('Answer saved. Refresh to update the conversation list.'));
             }
           } else if (payload.error) {
             throw new Error(payload.error);
           }
         }
       }
+      if (!saved) throw new Error('Connection interrupted before save confirmation. Check history before retrying.')
     } catch (err) {
-      console.warn('Stream failed, falling back to /ask:', err.message);
-      try {
-        const res = await api.post('/api/chat/ask', {
-          question: q,
-          conversation_id: activeConvId,
-          document_ids: selectedDocIds.length > 0 ? selectedDocIds : undefined,
-        });
-        const { answer, sources, conversation_id, message_id } = res.data;
-        if (!activeConvId) {
-          setActiveConvId(conversation_id);
-          const convsRes = await api.get('/api/chat/conversations');
-          setConversations(convsRes.data.conversations ?? []);
-        }
-        setMessages(prev => {
-          const base = prev.filter(m => m.id !== tempUserMsgId && m.id !== tempAsstMsgId);
-          return [
-            ...base,
-            { id: `user-${Date.now()}`, role: 'user', content: q, sources: [], created_at: new Date().toISOString(), conversation_id },
-            { id: message_id, role: 'assistant', content: answer, sources: sources ?? [], created_at: new Date().toISOString(), conversation_id },
-          ];
-        });
-      } catch (fallbackErr) {
-        setMessages(prev => prev.filter(m => m.id !== tempUserMsgId && m.id !== tempAsstMsgId));
-        const detail = fallbackErr.response?.data?.detail ?? fallbackErr.message ?? 'Failed to get a response.';
-        toast.error(detail);
-        setQuestion(q);
-      }
+      toast.error(controller.signal.aborted ? 'Response timed out or was cancelled. Check conversation history.' : err.message);
+      setQuestion(q);
     } finally {
+      clearTimeout(timer);
+      controller.abort();
+      activeRequest.current = null;
       setMessages(prev => prev.map(m => m.isStreaming ? { ...m, isStreaming: false } : m));
       setIsSending(false);
       inputRef.current?.focus();
@@ -445,9 +439,8 @@ export default function Chat() {
                     onClick={async (e) => {
                       e.stopPropagation();
                       try {
-                        const res = await fetch(`${API_BASE_URL}/api/chat/conversations/${conv.id}/export`);
-                        if (!res.ok) throw new Error();
-                        const blob = await res.blob();
+                        const res = await api.get(`/api/chat/conversations/${conv.id}/export`, { responseType: 'blob' });
+                        const blob = res.data;
                         const d = res.headers.get('Content-Disposition') || '';
                         const match = d.match(/filename="(.+?)"/);
                         const name = match ? match[1] : `conversation_${conv.id}.md`;

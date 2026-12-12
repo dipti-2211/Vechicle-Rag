@@ -16,25 +16,24 @@ function GoogleIcon() {
 }
 
 // ── Error extraction ──────────────────────────────────────────────────────────
-function extractAuthError(err, fallback = "New here? Try creating an account first.") {
-  if (import.meta.env.DEV) console.error('[Auron] auth error:', err)
-
+function extractAuthError(err, fallback = 'Sign-in failed. Please try again.') {
   const raw =
     (err?.message && String(err.message).trim()) ||
     (err?.error_description && String(err.error_description).trim()) ||
     (err?.msg && String(err.msg).trim()) ||
     ''
 
-  if (!raw || raw === '[object Object]') return fallback
-
   const lower = raw.toLowerCase()
   if (
+    err?.code === 'user_not_found' ||
+    err?.code === 'invalid_credentials' ||
     lower.includes('invalid login credentials') ||
     lower.includes('invalid email or password') ||
     lower.includes('user not found') ||
     lower.includes('no user found')
-  )
-    return "New here? Try creating an account first."
+  ) {
+    return <>New here? Try <Link to="/signup" className="underline">Sign Up</Link>.</>
+  }
   if (lower.includes('email not confirmed') || lower.includes('not confirmed'))
     return 'Email not confirmed. Please check your inbox.'
   if (lower.includes('rate limit') || lower.includes('too many requests'))
@@ -67,7 +66,7 @@ function OrDivider() {
 // ── Component ─────────────────────────────────────────────────────────────────
 export default function Login() {
   const navigate = useNavigate()
-  const { signIn, signInWithGoogle, signInAnonymously } = useAuth()
+  const { loading: resolvingSession, signIn, signInWithGoogle, signInAnonymously } = useAuth()
 
   const [email, setEmail]       = useState('')
   const [password, setPassword] = useState('')
@@ -77,7 +76,7 @@ export default function Login() {
   const [googleLoading, setGoogleLoading] = useState(false)
   const [anonLoading, setAnonLoading]     = useState(false)
 
-  const anyLoading = loading || googleLoading || anonLoading
+  const anyLoading = resolvingSession || loading || googleLoading || anonLoading
 
   // ── Email + password sign-in ──────────────────────────────────────
   const handleSubmit = async (e) => {
@@ -145,7 +144,7 @@ export default function Login() {
 
           {/* Error banner */}
           {error && (
-            <div className="mb-5 px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-sm">
+            <div role="alert" className="mb-5 px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-sm">
               {error}
             </div>
           )}

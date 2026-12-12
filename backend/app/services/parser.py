@@ -7,8 +7,6 @@ Responsible for extracting raw text from uploaded files (PDF, CSV, XLSX, TXT, DO
 import logging
 from pathlib import Path
 
-import pandas as pd
-from pypdf import PdfReader
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +52,7 @@ class DocumentParser:
     @staticmethod
     def _parse_pdf(path: Path) -> str:
         """Extract text from a PDF file."""
+        from pypdf import PdfReader
         text = []
         with open(path, 'rb') as f:
             reader = PdfReader(f)
@@ -66,6 +65,7 @@ class DocumentParser:
     @staticmethod
     def _parse_csv(path: Path) -> str:
         """Extract text from a CSV by converting rows to readable text."""
+        import pandas as pd
         for encoding in ('utf-8', 'utf-8-sig', 'latin-1', 'cp1252'):
             try:
                 df = pd.read_csv(path, encoding=encoding)
@@ -85,6 +85,7 @@ class DocumentParser:
         merged title cells. Converts each non-empty row into a readable pipe-
         separated string so Gemini can understand tabular data.
         """
+        import pandas as pd
         try:
             # header=None: treat all rows as data, columns are 0, 1, 2...
             all_sheets = pd.read_excel(path, sheet_name=None, header=None)
@@ -112,8 +113,9 @@ class DocumentParser:
             return df.to_string(index=False)
 
     @staticmethod
-    def _df_noheader_to_text(df: pd.DataFrame) -> str:
+    def _df_noheader_to_text(df) -> str:
         """Convert a header=None DataFrame to pipe-separated readable lines."""
+        import pandas as pd
         lines = []
         for _, row in df.iterrows():
             cells = [str(v).strip() for v in row if pd.notna(v) and str(v).strip() not in ('', 'nan', 'NaN')]
@@ -122,8 +124,9 @@ class DocumentParser:
         return "\n".join(lines)
 
     @staticmethod
-    def _df_to_text(df: pd.DataFrame) -> str:
+    def _df_to_text(df) -> str:
         """Convert a DataFrame with named columns to readable 'Col: Value' lines."""
+        import pandas as pd
         cols = df.columns.tolist()
         lines = []
         for _, row in df.iterrows():

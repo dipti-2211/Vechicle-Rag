@@ -22,6 +22,8 @@ Feedback & Analytics:
 
 import json
 import logging
+import sqlite3
+from postgrest.exceptions import APIError
 from datetime import date
 from typing import AsyncGenerator, Optional
 
@@ -29,7 +31,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.auth.deps import get_current_user, require_user, CurrentUser
+from app.auth.deps import require_user, CurrentUser
 from app.models.database import get_database
 from app.models.schemas import (
     AnalyticsResponse,
@@ -45,7 +47,8 @@ from app.models.schemas import (
     ErrorResponse,
 )
 from app.services.chat_service import ChatService
-from app.services.rag_service import RagService, QUOTA_ERROR_MSG
+from app.services.gemini import UpstreamError
+from app.services.rag_service import RagService
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +69,20 @@ def _get_rag_service() -> RagService:
 def _get_service() -> ChatService:
     """Create a ChatService with the current database."""
     return ChatService(get_database())
+
+
+async def _claim_request(body, user_id):
+    if body.request_id is None:
+        return  # Older clients did not send a request identifier.
+    try:
+        await get_database().execute(
+            "INSERT INTO chat_requests (user_id, request_id) VALUES (?, ?)",
+            (user_id, str(body.request_id)),
+        )
+    except (sqlite3.IntegrityError, APIError) as exc:
+        if isinstance(exc, sqlite3.IntegrityError) or exc.code == "23505":
+            raise HTTPException(409, "Request already received. Check conversation history.") from None
+        raise
 
 
 class ConversationUpdateTitle(BaseModel):
@@ -103,6 +120,7 @@ async def ask_question(
     6. Return answer + sources + conversation context
     """
     service = _get_service()
+    await _claim_request(body, current_user.user_id)
     rag = _get_rag_service()
 
     # ── Step 1: Resolve conversation ──────────────────────────────────
@@ -133,7 +151,9 @@ async def ask_question(
     history_response = await service.get_messages(conversation_id, user_id=current_user.user_id)
     history = []
     if history_response:
-        for msg in history_response.messages[:-1]:  # Exclude the just-added user message
+        for msg in history_response.messages:
+            if msg.id == user_msg.id:
+                continue
             history.append({"role": msg.role, "content": msg.content})
 
     # ── Step 4: Run RAG pipeline ────────────────────────────────────────────────
@@ -152,19 +172,19 @@ async def ask_question(
             detail=str(e),
         )
     except RuntimeError as e:
-        err_str = str(e)
+        err_str = str(e) if isinstance(e, UpstreamError) else "Document retrieval or generation failed."
         # Return 429 if this is a quota error, otherwise 500
-        status_code = 429 if QUOTA_ERROR_MSG in err_str else 500
-        logger.error("RAG pipeline error for conversation %s: %s", conversation_id, e)
+        status_code = getattr(e, "status", 500)
+        logger.error("rag_failure", extra={"extra_data": {"cause": str(e) if isinstance(e, UpstreamError) else type(e).__name__}})
         raise HTTPException(
             status_code=status_code,
             detail=err_str,
         )
     except Exception as e:
-        logger.error("RAG pipeline error for conversation %s: %s", conversation_id, e)
+        logger.error("rag_failure", extra={"extra_data": {"cause": str(e) if isinstance(e, UpstreamError) else type(e).__name__}})
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to generate answer: {e}",
+            detail="Failed to generate answer.",
         )
 
     # ── Step 5: Save assistant message ────────────────────────────────
@@ -208,6 +228,7 @@ async def stream_question(
     Streaming RAG endpoint — yields SSE tokens, saves message to DB at end.
     """
     service = _get_service()
+    await _claim_request(body, current_user.user_id)
     rag = _get_rag_service()
 
     # ── Step 1–3: Same conversation / history setup as /ask ────────────
@@ -224,7 +245,7 @@ async def stream_question(
         conversation_id = conv.id
 
     # Save user message
-    await service.add_message(
+    user_msg = await service.add_message(
         conversation_id=conversation_id,
         role="user",
         content=body.question,
@@ -235,8 +256,8 @@ async def stream_question(
     history_resp = await service.get_messages(conversation_id, user_id=current_user.user_id)
     history = [
         {"role": m.role, "content": m.content}
-        for m in history_resp.messages[:-1]  # exclude the message we just added
-        if m.role in ("user", "assistant")
+        for m in history_resp.messages
+        if m.id != user_msg.id and m.role in ("user", "assistant")
     ]
 
     async def _event_stream() -> AsyncGenerator[str, None]:
@@ -263,15 +284,15 @@ async def stream_question(
                 yield sse_line
 
         except RuntimeError as e:
-            err_str = str(e)
-            logger.error("Stream error for conversation %s: %s", conversation_id, e)
+            err_str = str(e) if isinstance(e, UpstreamError) else "Document retrieval or generation failed."
+            logger.error("stream_failure", extra={"extra_data": {"cause": str(e) if isinstance(e, UpstreamError) else type(e).__name__}})
             # Emit a clean SSE error event instead of a raw exception
             yield f"data: {json.dumps({'error': err_str})}\n\n"
             return
 
         except Exception as e:
-            logger.error("Stream error for conversation %s: %s", conversation_id, e)
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            logger.error("stream_failure", extra={"extra_data": {"cause": str(e) if isinstance(e, UpstreamError) else type(e).__name__}})
+            yield f"data: {json.dumps({'error': 'Generation interrupted.'})}\n\n"
             return
 
         # Save completed assistant message to DB
@@ -295,7 +316,8 @@ async def stream_question(
             # Emit a final metadata event with IDs
             yield f"data: {json.dumps({'saved': True, 'message_id': assistant_msg.id, 'conversation_id': conversation_id})}\n\n"
         except Exception as save_err:
-            logger.error("Failed to save streamed message: %s", save_err)
+            logger.error("stream_save_failed")
+            yield 'data: {"error":"Conversation save failed."}\n\n'
 
     return StreamingResponse(
         _event_stream(),
@@ -464,7 +486,7 @@ async def rate_message(
         )
 
     service = _get_service()
-    result = await service.rate_message(message_id, body.rating)
+    result = await service.rate_message(message_id, body.rating, current_user.user_id)
 
     if result is None:
         raise HTTPException(
@@ -509,7 +531,7 @@ async def get_analytics(
 )
 async def export_conversation(
     conversation_id: str,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_user),
 ) -> StreamingResponse:
     """
     Build a Markdown document from all messages in the conversation and

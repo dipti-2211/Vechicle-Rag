@@ -1,5 +1,5 @@
 import axios from 'axios'
-import { supabase } from '../lib/supabase'
+import { boundedSession } from '../lib/supabase'
 
 /**
  * Determine the API base URL at runtime.
@@ -48,14 +48,10 @@ const api = axios.create({
 // Authorization: Bearer <access_token> into every request.
 // The backend verifies this token to identify the current user.
 api.interceptors.request.use(async (config) => {
-  try {
-    const { data: { session } } = await supabase.auth.getSession()
-    if (session?.access_token) {
-      config.headers['Authorization'] = `Bearer ${session.access_token}`
-    }
-  } catch {
-    // Session unavailable — request proceeds without auth header
-  }
+  if (config.headers.get('Authorization')) return config
+  const { data: { session } } = await boundedSession()
+  if (!session?.access_token) throw new Error('Please sign in to continue.')
+  config.headers.set('Authorization', `Bearer ${session.access_token}`)
   return config
 })
 

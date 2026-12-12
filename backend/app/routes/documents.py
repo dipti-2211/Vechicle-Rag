@@ -34,10 +34,10 @@ from app.models.schemas import (
     DocumentStatusResponse,
     ErrorResponse,
 )
-from app.services.document_service import DocumentService
-from app.services.vector_store import VectorStore
-from app.services.parser import DocumentParser
-from app.services.chunker import DocumentChunker
+from app.services.document_service import DocumentService, document_path
+from app.services.vector_store import get_vector_store as _get_vector_store
+from app.services.chunk_store import persist_chunks, index_document
+from app.services.gemini import UpstreamError
 from app.services.metadata_extractor import MetadataExtractor
 
 logger = logging.getLogger(__name__)
@@ -49,19 +49,6 @@ router = APIRouter()
 # If the user uploads 3 files at once, each upload returns 201 immediately, but
 # their embedding stages are serialised here → no concurrent RPM exhaustion.
 _embed_semaphore = asyncio.Semaphore(1)
-
-
-# ── Shared singleton vector store (expensive to init) ────────────────────────
-# We load it once at module level so the embedding model isn't reloaded per request.
-_vector_store: Optional[VectorStore] = None
-
-
-def _get_vector_store() -> VectorStore:
-    """Get or create the singleton VectorStore instance."""
-    global _vector_store
-    if _vector_store is None:
-        _vector_store = VectorStore()
-    return _vector_store
 
 
 def _get_service() -> DocumentService:
@@ -88,8 +75,7 @@ def _friendly_error(raw: str) -> str:
         or "12:30 pm ist" in low
     ):
         return (
-            "Embedding quota exhausted for today (1,000 requests/day free-tier limit). "
-            "Quota resets at 12:30 PM IST. Please try again after the reset."
+            "Gemini embedding quota is exhausted. Check the project quota before retrying."
         )
 
     # ── Per-minute quota (RPM / TPM) ─────────────────────────────────────────
@@ -138,6 +124,18 @@ async def _process_document(
     storage_path: Optional[str] = None,
     user_id: Optional[str] = None,
 ) -> None:
+    async with _embed_semaphore:
+        await _process_one(doc_id, file_path, file_type, original_filename, storage_path, user_id)
+
+
+async def _process_one(
+    doc_id: str,
+    file_path: str,
+    file_type: str,
+    original_filename: str,
+    storage_path: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> None:
     """
     Background task: upload to Supabase Storage → parse → chunk → embed →
     persist chunks → update status='ready'.
@@ -152,6 +150,8 @@ async def _process_document(
         storage_path: Supabase Storage path if already uploaded (may be None).
         user_id: Owner's UUID — included in chunk metadata for user-scoped retrieval.
     """
+    from app.services.parser import DocumentParser
+    from app.services.chunker import DocumentChunker
     settings = get_settings()
     service = _get_service()
 
@@ -165,7 +165,7 @@ async def _process_document(
         if not storage_path and settings.supabase_configured:
             logger.info("[%s] Step 0 — Uploading to Supabase Storage...", doc_id)
             from app.services.supabase_client import upload_file_to_storage
-            storage_path = upload_file_to_storage(
+            storage_path = await asyncio.to_thread(upload_file_to_storage,
                 file_path=file_path,
                 document_id=doc_id,
                 original_filename=original_filename,
@@ -175,11 +175,11 @@ async def _process_document(
                 await service.update_storage_path(doc_id, storage_path)
                 logger.info("[%s] Uploaded to Supabase Storage: %s", doc_id, storage_path)
             else:
-                logger.warning("[%s] Supabase Storage upload failed — continuing without cloud storage.", doc_id)
+                raise RuntimeError('Original file could not be saved to Storage.')
 
         # ── Step 1: Parse ──────────────────────────────────────────────
         logger.info("[%s] Step 1/3 — Parsing...", doc_id)
-        text = DocumentParser.parse(file_path, file_type)
+        text = await asyncio.to_thread(DocumentParser.parse, file_path, file_type)
 
         if not text or not text.strip():
             raise ValueError("Parser returned empty text — document may be blank or image-only.")
@@ -189,8 +189,10 @@ async def _process_document(
         if file_type == "pdf":
             try:
                 from pypdf import PdfReader
-                with open(file_path, "rb") as f:
-                    page_count = len(PdfReader(f).pages)
+                def count_pages():
+                    with open(file_path, "rb") as file:
+                        return len(PdfReader(file).pages)
+                page_count = await asyncio.to_thread(count_pages)
             except Exception:
                 page_count = None
 
@@ -200,15 +202,13 @@ async def _process_document(
             chunk_size=settings.chunk_size,
             chunk_overlap=settings.chunk_overlap,
         )
-        chunks = chunker.chunk_text(text)
+        chunks = await asyncio.to_thread(chunker.chunk_text, text)
 
         if not chunks:
             raise ValueError("Chunker produced zero chunks — document text may be too short.")
 
         # ── Step 2.5: Cap chunk count ────────────────────────────────────
-        # Guard against very large documents exhausting the Gemini free-tier
-        # daily request quota (1,000 RPD). Each batch of 100 chunks = 1 request,
-        # so 200 chunks max = at most 2 API calls per document.
+        # Keep processing within the configured per-document quota budget.
         max_chunks = settings.max_chunks_per_doc
         if len(chunks) > max_chunks:
             logger.warning(
@@ -223,46 +223,18 @@ async def _process_document(
         # _embed_semaphore ensures only ONE document is embedding at a time
         # across all concurrent background tasks.  If another upload is already
         # embedding, this task waits here until that one finishes.
-        logger.info("[%s] Step 3/3 — Waiting for embedding slot (%d chunks)...", doc_id, len(chunks))
-        async with _embed_semaphore:
-            logger.info("[%s] Step 3/3 — Embedding %d chunks...", doc_id, len(chunks))
-            vector_store = _get_vector_store()
-            chunk_metadata = {
-                "original_filename": original_filename,
-                "file_type": file_type,
-            }
-            # user_id is passed so chunks are tagged with the owner's ID in ChromaDB.
-            # run_in_executor: add_chunks is synchronous and may time.sleep() during
-            # 429 retries — running it in a thread pool prevents blocking the event loop.
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(
-                None,
-                lambda: vector_store.add_chunks(
-                    document_id=doc_id,
-                    chunks=chunks,
-                    metadata=chunk_metadata,
-                    user_id=user_id,
-                ),
-            )
 
-        # ── Step 3.5: Persist chunks to Supabase for restart recovery ──
-        logger.info("[%s] Step 3.5 — Persisting chunks to database...", doc_id)
-        try:
-            db = get_database()
-            from app.services.chunk_store import persist_chunks
-            await persist_chunks(
-                db=db,
-                document_id=doc_id,
-                chunks=chunks,
-                base_metadata=chunk_metadata,
-            )
-        except Exception as chunk_err:
-            # Non-fatal: ChromaDB already has the data, this is just for restart recovery
-            logger.warning("[%s] Chunk persistence failed (non-fatal): %s", doc_id, chunk_err)
+        logger.info("[%s] Step 3/3 — Embedding %d chunks...", doc_id, len(chunks))
+        store = await asyncio.to_thread(_get_vector_store)
+        db = get_database()
+        await persist_chunks(db, doc_id, chunks, {'original_filename': original_filename, 'file_type': file_type})
+        await index_document(store, db, {'id': doc_id, 'user_id': user_id,
+                                         'original_filename': original_filename}, len(chunks))
+
 
         # ── Step 3.6: Extract vehicle metadata ────────────────────────
         logger.info("[%s] Step 3.6 — Extracting vehicle metadata...", doc_id)
-        metadata = MetadataExtractor.extract(text)
+        metadata = await asyncio.to_thread(MetadataExtractor.extract, text)
 
         # ── Step 4: Mark as ready ─────────────────────────────────────
         await service.update_document_status(
@@ -282,11 +254,11 @@ async def _process_document(
 
     except Exception as e:
         raw_err = str(e)
-        logger.error("Pipeline failed for document %s: %s", doc_id, raw_err)
+        logger.error("Pipeline failed for document %s: %s", doc_id, type(e).__name__)
         await service.update_document_status(
             document_id=doc_id,
             status="error",
-            error_message=_friendly_error(raw_err),
+            error_message=str(e) if isinstance(e, UpstreamError) else _friendly_error(raw_err),
         )
 
 
@@ -353,12 +325,19 @@ async def upload_document(
 
     # Create the database record (status='processing'), tagged with user_id
     try:
+        storage_path = None
+        if settings.supabase_configured:
+            from app.services.supabase_client import upload_file_to_storage
+            storage_path = await asyncio.to_thread(upload_file_to_storage, str(file_path), doc_id, Path(file.filename).name)
+            if not storage_path:
+                raise RuntimeError('Original file could not be saved.')
         doc = await service.create_document_record(
             original_filename=file.filename,
             file_type=file_type,
             file_size=size,
             file_path=str(file_path),
             doc_id=doc_id,
+            storage_path=storage_path,
             user_id=current_user.user_id,
         )
     except Exception as e:
@@ -374,7 +353,7 @@ async def upload_document(
         file_path=str(file_path),
         file_type=file_type,
         original_filename=file.filename,
-        storage_path=None,
+        storage_path=storage_path,
         user_id=current_user.user_id,
     )
 
@@ -494,8 +473,8 @@ async def delete_document(
 
     # 1. Delete vectors from ChromaDB first
     try:
-        vector_store = _get_vector_store()
-        deleted_chunks = vector_store.delete_chunks(document_id)
+        vector_store = await asyncio.to_thread(_get_vector_store)
+        deleted_chunks = await asyncio.to_thread(vector_store.delete_chunks, document_id)
         logger.info("Deleted %d vector chunks for document %s.", deleted_chunks, document_id)
     except Exception as e:
         logger.error("Error deleting vectors for document %s: %s", document_id, e)
@@ -507,9 +486,9 @@ async def delete_document(
             "SELECT storage_path FROM documents WHERE id = ?",
             (document_id,),
         )
-        if raw and raw.get("storage_path"):
+        if raw and raw.get("storage_path") and raw["storage_path"].split("/")[:-1] == [document_id]:
             from app.services.supabase_client import delete_file_from_storage
-            deleted_storage = delete_file_from_storage(raw["storage_path"])
+            deleted_storage = await asyncio.to_thread(delete_file_from_storage, raw["storage_path"])
             if deleted_storage:
                 logger.info("Deleted Supabase Storage file for document %s.", document_id)
     except Exception as e:
@@ -546,6 +525,7 @@ async def preview_document(
     Parse the stored file and return a content preview.
     Re-uses DocumentParser so the result matches what's in the vector store.
     """
+    from app.services.parser import DocumentParser
     PREVIEW_CHARS = 800
 
     service = _get_service()
@@ -572,12 +552,13 @@ async def preview_document(
     # file_path is intentionally excluded from DocumentResponse (security).
     # Fetch it directly from the raw database row.
     db = get_database()
-    raw = await db.fetch_one("SELECT file_path, file_type FROM documents WHERE id = ?", (document_id,))
-    if raw is None:
-        raise HTTPException(status_code=404, detail=f"Document not found: {document_id}")
-
     try:
-        text = DocumentParser.parse(raw["file_path"], raw["file_type"])
+        local_path = document_path(document_id, doc.file_type)
+        if local_path.is_file():
+            text = await asyncio.to_thread(DocumentParser.parse, str(local_path), doc.file_type)
+        else:
+            rows = await db.fetch_all("SELECT chunk_text FROM document_chunks WHERE document_id = ? ORDER BY chunk_index", (document_id,))
+            text = "\n".join(row["chunk_text"] for row in rows)
         total_chars = len(text)
         truncated   = total_chars > PREVIEW_CHARS
         preview     = text[:PREVIEW_CHARS].strip()
