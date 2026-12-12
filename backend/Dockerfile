@@ -72,7 +72,7 @@ EXPOSE 8000
 # ── Health Check ──────────────────────────────────────────────────────────────
 # 30s start period is enough — no ML model download needed at startup
 HEALTHCHECK --interval=30s --timeout=15s --start-period=30s --retries=3 \
-    CMD curl -f http://localhost:8000/health || exit 1
+    CMD curl -f http://localhost:${PORT:-8000}/health || exit 1
 
 # ── Start Application ─────────────────────────────────────────────────────────
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port \"$PORT\" --workers 1 --no-access-log"]

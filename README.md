@@ -5,18 +5,20 @@
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![React](https://img.shields.io/badge/React-19+-61DAFB?logo=react&logoColor=black)](https://react.dev)
-[![Gemini](https://img.shields.io/badge/Google_Gemini-2.0_Flash-4285F4?logo=google&logoColor=white)](https://ai.google.dev)
+[![Gemini](https://img.shields.io/badge/Google_Gemini-3.1_Flash_Lite-4285F4?logo=google&logoColor=white)](https://ai.google.dev)
 [![ChromaDB](https://img.shields.io/badge/ChromaDB-Vector_Store-FF6B35)](https://www.trychroma.com)
 
 ---
+
+For Render and Supabase settings, migration and release checks, see [the deployment guide](DEPLOYMENT.md).
 
 ## ✨ Features
 
 | Feature | Description |
 |---|---|
 | 📄 **Multi-format Upload** | PDF, CSV, XLSX, DOCX, TXT support |
-| 🔍 **Semantic Search** | ChromaDB + sentence-transformers embeddings |
-| 🤖 **RAG Pipeline** | Gemini 2.0 Flash with context-aware answers |
+| 🔍 **Semantic Search** | ChromaDB + Gemini embeddings |
+| 🤖 **RAG Pipeline** | Gemini 3.1 Flash-Lite with context-aware answers |
 | 💬 **Streaming Chat** | Real-time SSE token streaming |
 | 👍 **Answer Feedback** | Thumbs up/down rating on every answer |
 | 📊 **Analytics Dashboard** | Satisfaction rate + document status charts |
@@ -39,7 +41,7 @@ graph TD
     subgraph "Document Pipeline"
         API -->|1. Parse| P["📄 DocumentParser<br/>(PDF/CSV/TXT/DOCX)"]
         P -->|2. Chunk| C["✂️ DocumentChunker<br/>(sliding window)"]
-        C -->|3. Embed| E["🔢 SentenceTransformer<br/>(all-MiniLM-L6-v2)"]
+        C -->|3. Embed| E["🔢 Gemini Embedding 2"]
         E -->|4. Store| VDB[("🗄️ ChromaDB<br/>Vector Store")]
     end
 
@@ -47,12 +49,12 @@ graph TD
         API -->|Query| QE["🔢 Query Embed"]
         QE -->|Similarity search| VDB
         VDB -->|Top-K chunks| PROMPT["📝 Prompt Builder"]
-        PROMPT -->|Augmented prompt| LLM["🤖 Gemini 2.0 Flash"]
+        PROMPT -->|Augmented prompt| LLM["🤖 Gemini 3.1 Flash-Lite"]
         LLM -->|Stream tokens| FE
     end
 
     subgraph "Persistence"
-        API <-->|Documents + Conversations + Messages| DB[("💾 SQLite")]
+        API <-->|Documents + Conversations + Messages| DB[("Supabase Postgres / local SQLite")]
     end
 
     FE -->|Display answer + sources| U
@@ -67,10 +69,10 @@ graph TD
 | **Frontend** | React 19, Vite 6, TailwindCSS, React Router v6 |
 | **UI Components** | Lucide Icons, React Markdown, React Hot Toast |
 | **Backend** | FastAPI, Python 3.11, uvicorn |
-| **Database** | SQLite via aiosqlite (async) |
+| **Database** | Supabase Postgres in production, SQLite for explicit local development |
 | **Vector Store** | ChromaDB (persistent, local) |
-| **Embeddings** | sentence-transformers (`all-MiniLM-L6-v2`) |
-| **LLM** | Google Gemini 2.0 Flash (REST API) |
+| **Embeddings** | Google Gemini Embedding 2 (3072 dimensions) |
+| **LLM** | Google Gemini 3.1 Flash-Lite (google-genai) |
 | **Deployment** | Docker + nginx |
 
 ---
@@ -250,11 +252,11 @@ npm run preview                   # Preview production build
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `GEMINI_API_KEY` | ✅ Yes | — | Google Gemini API key |
-| `GEMINI_MODEL` | No | `gemini-2.0-flash` | LLM model name |
-| `DATABASE_PATH` | No | `./data/app.db` | SQLite file path |
+| `GEMINI_LLM_MODEL` | No | `gemini-3.1-flash-lite` | LLM model name |
+| `DATABASE_PATH` | No | `./data/vehicle_intelligence.db` | SQLite file path |
 | `UPLOAD_DIR` | No | `./data/documents` | File upload directory |
 | `VECTOR_DB_PATH` | No | `./data/vectordb` | ChromaDB directory |
-| `EMBEDDING_MODEL` | No | `all-MiniLM-L6-v2` | Embedding model |
+| `GEMINI_EMBEDDING_MODEL` | No | `gemini-embedding-2` | Embedding model |
 | `TOP_K_RESULTS` | No | `5` | RAG top-k chunks |
 | `CORS_ORIGINS` | No | `http://localhost:5173` | Allowed origins |
 

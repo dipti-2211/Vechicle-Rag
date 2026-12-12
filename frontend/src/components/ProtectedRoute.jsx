@@ -9,7 +9,7 @@ import { useAuth } from '../contexts/useAuth'
 import { LoadingSpinner } from './ui/Loading'
 
 export default function ProtectedRoute({ children }) {
-  const { user, loading } = useAuth()
+  const { user, loading, startupError } = useAuth()
 
   if (loading) {
     return (
@@ -17,6 +17,10 @@ export default function ProtectedRoute({ children }) {
         <LoadingSpinner size={40} />
       </div>
     )
+  }
+
+  if (startupError) {
+    return <div role="alert" className="p-8 text-white">{startupError} <button onClick={() => location.reload()}>Reload</button></div>
   }
 
   if (!user) {

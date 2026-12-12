@@ -370,10 +370,7 @@ export default function Settings() {
     if (deleteText !== 'DELETE') return
     setDeleting(true)
     try {
-      const { data: { session } } = await supabase.auth.getSession()
-      await api.delete('/api/auth/delete-account', {
-        headers: { Authorization: `Bearer ${session?.access_token}` },
-      })
+      await api.delete('/api/auth/delete-account')
       await signOut()
       navigate('/login')
     } catch (e) {

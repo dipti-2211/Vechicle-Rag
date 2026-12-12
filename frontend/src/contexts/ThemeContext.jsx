@@ -7,7 +7,6 @@ export function ThemeProvider({ children }) {
 
   useEffect(() => {
     window.document.documentElement.classList.add('dark');
-    localStorage.setItem('theme', 'dark');
   }, []);
 
   // No-op: kept so any code importing toggleTheme doesn't break

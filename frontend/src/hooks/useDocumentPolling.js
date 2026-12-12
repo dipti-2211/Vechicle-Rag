@@ -18,13 +18,17 @@ export function useDocumentPolling(intervalMs = 3000) {
   const [loading, setLoading]     = useState(true);
   const [error, setError]         = useState(null);
   const intervalRef               = useRef(null);
+  const pending = useRef(null);
   const mountedRef                = useRef(true);
   const errorCountRef             = useRef(0);  // stop after 3 consecutive fetch failures
 
   const fetchDocuments = useCallback(async () => {
+    if (pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
     try {
-      const res = await api.get('/api/documents');
-      if (!mountedRef.current) return;
+      const res = await api.get('/api/documents', {signal: controller.signal});
+      if (controller.signal.aborted || !mountedRef.current) return;
 
       const docs = res.data.documents ?? [];
       setDocuments(docs);
@@ -45,7 +49,7 @@ export function useDocumentPolling(intervalMs = 3000) {
         intervalRef.current = setInterval(fetchDocuments, intervalMs);
       }
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (controller.signal.aborted || !mountedRef.current) return;
       setError(err?.response?.data?.detail ?? 'Failed to load documents.');
       errorCountRef.current += 1;
 
@@ -56,7 +60,8 @@ export function useDocumentPolling(intervalMs = 3000) {
         intervalRef.current = null;
       }
     } finally {
-      if (mountedRef.current) {
+      if (pending.current === controller) pending.current = null;
+      if (!controller.signal.aborted && mountedRef.current) {
         setLoading(false);
       }
     }
@@ -70,6 +75,8 @@ export function useDocumentPolling(intervalMs = 3000) {
     return () => {
       // Cleanup: stop timer and mark unmounted
       mountedRef.current = false;
+      pending.current?.abort();
+      pending.current = null;
       if (intervalRef.current) {
         clearInterval(intervalRef.current);
         intervalRef.current = null;

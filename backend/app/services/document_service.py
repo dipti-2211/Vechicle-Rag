@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from app.config import get_settings
 from app.models.database import Database
 from app.models.schemas import (
     DocumentResponse,
@@ -23,6 +24,14 @@ from app.models.schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def document_path(document_id, file_type):
+    """Resolve the server-generated upload name inside the current upload directory."""
+    settings = get_settings()
+    if str(uuid.UUID(document_id)) != document_id or "." + file_type not in settings.allowed_extensions:
+        raise ValueError("Invalid stored document reference.")
+    return Path(settings.upload_dir) / f"{document_id}.{file_type}"
 
 
 class DocumentService:
@@ -114,6 +123,7 @@ class DocumentService:
         file_path: str,
         doc_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        storage_path: Optional[str] = None,
     ) -> DocumentResponse:
         """
         Create a new document record in the database.
@@ -137,10 +147,10 @@ class DocumentService:
         if user_id:
             await self.db.execute(
                 """
-                INSERT INTO documents (id, filename, original_filename, file_type, file_size, file_path, status, user_id)
-                VALUES (?, ?, ?, ?, ?, ?, 'processing', ?)
+                INSERT INTO documents (id, filename, original_filename, file_type, file_size, file_path, status, user_id, storage_path)
+                VALUES (?, ?, ?, ?, ?, ?, 'processing', ?, ?)
                 """,
-                (doc_id, filename, original_filename, file_type, file_size, file_path, user_id),
+                (doc_id, filename, original_filename, file_type, file_size, file_path, user_id, storage_path),
             )
         else:
             await self.db.execute(
@@ -227,16 +237,8 @@ class DocumentService:
         if doc is None:
             return None
 
-        # Retrieve the stored file path from the DB (file_path is not on DocumentResponse)
-        row = await self.db.fetch_one(
-            "SELECT file_path FROM documents WHERE id = ?",
-            (document_id,),
-        )
-        if row and row.get("file_path"):
-            stored_file = Path(row["file_path"])
-            if stored_file.exists():
-                stored_file.unlink()
-                logger.info("Deleted file: %s", stored_file)
+        stored_file = document_path(document_id, doc.file_type)
+        stored_file.unlink(missing_ok=True)
 
         # Delete from database (cascade removes associated chunks)
         await self.db.execute(
@@ -250,26 +252,13 @@ class DocumentService:
 
     async def get_document_count(self, user_id: Optional[str] = None) -> int:
         """Get the total number of documents (optionally for a specific user)."""
-        try:
-            if user_id:
-                row = await self.db.fetch_one(
-                    "SELECT COUNT(*) as count FROM documents WHERE user_id = ?",
-                    (user_id,),
-                )
-            else:
-                row = await self.db.fetch_one("SELECT COUNT(*) as count FROM documents")
-            if row:
-                return row.get("count", 0) or 0
-        except Exception:
-            pass
-        # Fallback: fetch all and count (works on Supabase PostgREST)
+        query = "SELECT COUNT(*) as count FROM documents"
+        params = ()
         if user_id:
-            rows = await self.db.fetch_all(
-                "SELECT * FROM documents WHERE user_id = ?", (user_id,)
-            )
-        else:
-            rows = await self.db.fetch_all("SELECT * FROM documents")
-        return len(rows)
+            query += " WHERE user_id = ?"
+            params = (user_id,)
+        row = await self.db.fetch_one(query, params)
+        return row["count"]
 
     async def get_document_stats(self, user_id: Optional[str] = None):
         """

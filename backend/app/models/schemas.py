@@ -6,6 +6,7 @@ Using Pydantic v2 for validation, serialization, and documentation.
 """
 
 from typing import Optional
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -154,6 +155,7 @@ class MessageListResponse(BaseModel):
 class ChatRequest(BaseModel):
     """Request model for sending a chat message."""
 
+    request_id: Optional[UUID] = None
     question: str = Field(
         ...,
         min_length=1,

@@ -43,6 +43,7 @@ class Settings(BaseSettings):
         return [origin.strip() for origin in self.allowed_origins.split(",")]
 
     # ── Database (SQLite — kept for local dev fallback) ───────────────
+    allow_local_sqlite: bool = False
     database_path: str = "./data/vehicle_intelligence.db"
 
     # ── Supabase ─────────────────────────────────────────────────────

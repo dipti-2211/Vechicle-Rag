@@ -42,7 +42,7 @@ import {
   useRef,
   useState,
 } from 'react'
-import { supabase } from '../lib/supabase'
+import { supabase, authClient, boundedSession } from '../lib/supabase'
 import api from '../api/axios'
 
 const AuthContext = createContext(null)
@@ -78,134 +78,82 @@ export function AuthProvider({ children }) {
   const isAnonymous = isAnonUser(user)
 
   // ── Demo-data seeding (permanent accounts only) ───────────────────────────
-  const initializeUser = async (accessToken) => {
-    // Guard: never fire the request if there's no valid token — would return 401.
-    if (!accessToken) {
-      console.warn('[Auron] initializeUser skipped: no access token available.')
-      return
-    }
-    // Safe debug — never log the actual token value.
-    console.debug('[Auron] initializeUser: session exists: true | access token exists:', !!accessToken)
-    try {
-      await api.post(
-        '/api/auth/initialize-user',
-        {},
-        { headers: { Authorization: `Bearer ${accessToken}` } }
-      )
-      console.debug('[Auron] initializeUser: request completed successfully')
-    } catch (err) {
-      console.warn('[Auron] User initialization failed:', err?.response?.data ?? err.message)
-    }
-  }
-
+  useEffect(() => {
+    if (!session?.user || session.user.is_anonymous || !session.access_token) return
+    const id = session.user.id
+    if (initializedRef.current.has(id)) return
+    initializedRef.current.add(id)
+    api.post('/api/auth/initialize-user', {}, {
+      headers: { Authorization: `Bearer ${session.access_token}` },
+    }).catch(() => initializedRef.current.delete(id))
+  }, [session])
 
   // ── Create a brand-new anonymous session ──────────────────────────────────
   // Shared by both the startup auto-refresh and the manual "Stay Anonymous" click.
   const _createFreshAnonSession = async () => {
     // Clear the old session from localStorage (no server round-trip needed)
-    await supabase.auth.signOut({ scope: 'local' })
+    const { error: signOutError } = await authClient().signOut({ scope: 'local' })
+    if (signOutError) throw signOutError
     // Obtain a brand-new anonymous UID from Supabase
-    const { data, error } = await supabase.auth.signInAnonymously()
+    const { data, error } = await authClient().signInAnonymously()
     if (error) throw error
     return data
   }
 
-  // ── Startup: resolve initial session ─────────────────────────────────────
+  const activeAnonymousId = useRef(null)
+  const [startupError, setStartupError] = useState('')
   useEffect(() => {
-    let didMount = true
-
-    async function resolveInitialSession() {
+    if (!supabase) { setLoading(false); return }
+    let mounted = true
+    let eventVersion = 0
+    const apply = next => {
+      setSession(next)
+      setUser(next?.user ?? null)
+      setStartupError('')
+      setLoading(false)
+    }
+    const watchdog = setTimeout(() => {
+      if (mounted) {
+        setStartupError('Session initialization timed out. Reload to reconnect.')
+        setLoading(false)
+      }
+    }, 15000)
+    const { data: { subscription } } = authClient().onAuthStateChange((event, next) => {
+      if (!mounted || event === 'INITIAL_SESSION' || refreshingAnonRef.current) return
+      if (next?.user?.is_anonymous && next.user.id !== activeAnonymousId.current) return
+      eventVersion++
+      clearTimeout(watchdog)
+      apply(next)
+    })
+    async function restore() {
       try {
-        const { data: { session: s } } = await supabase.auth.getSession()
-
-        if (!didMount) return
-
-        if (s?.user && isAnonUser(s.user)) {
-          // ─────────────────────────────────────────────────────────────────
-          // Persisted anonymous session found.
-          // Replace it with a fresh one so the user always starts clean.
-          // We mark refreshingAnonRef so the onAuthStateChange listener
-          // ignores intermediate SIGNED_OUT events from our own sign-out.
-          // ─────────────────────────────────────────────────────────────────
-          console.debug('[Auron] Startup: persisted anonymous session detected — refreshing to new UID.')
+        const { data, error } = await boundedSession()
+        if (error) throw error
+        if (!mounted || eventVersion) return
+        let next = data.session
+        if (next?.user?.is_anonymous) {
           refreshingAnonRef.current = true
           try {
-            const freshData = await _createFreshAnonSession()
-            if (didMount) {
-              setSession(freshData.session)
-              setUser(freshData.user)
-            }
-          } catch (err) {
-            console.warn('[Auron] Could not create fresh anonymous session:', err)
-            // Fallback: leave the user as logged-out
-            if (didMount) {
-              setSession(null)
-              setUser(null)
-            }
+            next = (await _createFreshAnonSession()).session
+            activeAnonymousId.current = next.user.id
           } finally {
             refreshingAnonRef.current = false
           }
-
-        } else {
-          // Permanent (email / Google) session — restore normally.
-          if (didMount) {
-            setSession(s)
-            setUser(s?.user ?? null)
-          }
         }
-      } catch (err) {
-        console.warn('[Auron] Session resolution error:', err)
-        if (didMount) {
-          setSession(null)
-          setUser(null)
+        if (mounted && !eventVersion) apply(next)
+      } catch {
+        if (mounted && !eventVersion) {
+          setStartupError('Could not restore your session. Reload to retry.')
+          setLoading(false)
         }
       } finally {
-        if (didMount) setLoading(false)
+        clearTimeout(watchdog)
       }
     }
-
-    resolveInitialSession()
-
-    // ── Listen for subsequent auth state changes ──────────────────────────
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(
-      async (event, s) => {
-        if (!didMount) return
-
-        // Ignore events fired by our own anonymous-refresh sequence.
-        if (refreshingAnonRef.current) return
-
-        if (event === 'SIGNED_OUT') {
-          setSession(null)
-          setUser(null)
-          setLoading(false)
-          return
-        }
-
-        setSession(s)
-        setUser(s?.user ?? null)
-        setLoading(false)
-
-        // Seed demo data exactly once per new permanent user sign-in.
-        if (
-          event === 'SIGNED_IN' &&
-          s?.user &&
-          !isAnonUser(s.user) &&
-          !initializedRef.current.has(s.user.id)
-        ) {
-          console.debug(
-            '[Auron] onAuthStateChange SIGNED_IN:',
-            'user exists:', !!s.user,
-            '| is anonymous:', isAnonUser(s.user),
-            '| access token exists:', !!s.access_token,
-          )
-          initializedRef.current.add(s.user.id)
-          await initializeUser(s.access_token)
-        }
-      }
-    )
-
+    restore()
     return () => {
-      didMount = false
+      mounted = false
+      clearTimeout(watchdog)
       subscription.unsubscribe()
     }
   }, [])
@@ -214,7 +162,7 @@ export function AuthProvider({ children }) {
 
   /** Email + password sign-in */
   const signIn = async (email, password) => {
-    const { data, error } = await supabase.auth.signInWithPassword({ email, password })
+    const { data, error } = await authClient().signInWithPassword({ email, password })
     if (error) throw error
     return data
   }
@@ -224,7 +172,7 @@ export function AuthProvider({ children }) {
    * "Confirm email" must be OFF in Supabase → Auth → Email for immediate access.
    */
   const signUp = async (email, password) => {
-    const { data, error } = await supabase.auth.signUp({ email, password })
+    const { data, error } = await authClient().signUp({ email, password })
     if (error) throw error
     return data
   }
@@ -235,7 +183,7 @@ export function AuthProvider({ children }) {
    * VITE_SITE_URL on Render must match the Supabase redirect URL allowlist.
    */
   const signInWithGoogle = async () => {
-    const { error } = await supabase.auth.signInWithOAuth({
+    const { error } = await authClient().signInWithOAuth({
       provider: 'google',
       options: {
         redirectTo: getOAuthRedirectUrl(),
@@ -255,6 +203,8 @@ export function AuthProvider({ children }) {
     refreshingAnonRef.current = true
     try {
       const freshData = await _createFreshAnonSession()
+      activeAnonymousId.current = freshData.user.id
+      setStartupError('')
       setSession(freshData.session)
       setUser(freshData.user)
       return freshData
@@ -264,23 +214,17 @@ export function AuthProvider({ children }) {
   }
 
   const signOut = async () => {
-    // Always clear local state first so the UI responds immediately.
-    // Server-side session invalidation may fail (e.g. 403 for an already-expired
-    // anonymous session) — that's non-fatal; the local token is discarded regardless.
+    const { error } = await authClient().signOut()
+    if (error) throw error
     setSession(null)
     setUser(null)
-    try {
-      await supabase.auth.signOut()
-    } catch (err) {
-      // Non-fatal — local state is already cleared above
-      console.warn('[Auron] Server-side signOut error (non-fatal):', err?.message ?? err)
-    }
   }
 
   const value = {
     user,
     session,
     loading,
+    startupError,
     isAnonymous,
     signIn,
     signUp,

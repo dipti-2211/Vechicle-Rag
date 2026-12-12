@@ -14,18 +14,19 @@ Endpoints:
     Cascades to profiles and user_preferences via ON DELETE CASCADE.
 """
 
+import asyncio
 import logging
 import tempfile
 import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
 from app.auth.deps import require_user, CurrentUser
 from app.config import get_settings
 from app.models.database import get_database
-from app.services.document_service import DocumentService
+from app.services.document_service import DocumentService, document_path
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -397,6 +398,8 @@ Road assistance: Check your vehicle insurance card for the roadside assistance n
 ]
 
 
+_seeding_users = set()
+
 # ── Endpoint ──────────────────────────────────────────────────────────────────
 
 @router.post(
@@ -409,6 +412,7 @@ Road assistance: Check your vehicle insurance card for the roadside assistance n
     ),
 )
 async def initialize_user(
+    background_tasks: BackgroundTasks,
     current_user: CurrentUser = Depends(require_user),
 ) -> dict:
     """
@@ -418,6 +422,17 @@ async def initialize_user(
     If not, creates 3 demo vehicle documents and triggers background processing
     through the document pipeline (parse → chunk → embed → store).
     """
+    uid = current_user.user_id
+    if current_user.is_anonymous or uid in _seeding_users:
+        return {"seeded": False}
+    _seeding_users.add(uid)
+    try:
+        return await _queue_demos(current_user, background_tasks)
+    finally:
+        _seeding_users.discard(uid)
+
+
+async def _queue_demos(current_user, background_tasks):
     settings = get_settings()
     db = get_database()
     service = DocumentService(db)
@@ -445,43 +460,41 @@ async def initialize_user(
 
         try:
             # Write demo content to the upload directory
-            file_path.write_text(demo["content"], encoding="utf-8")
+            await asyncio.to_thread(file_path.write_text, demo["content"], encoding="utf-8")
             file_size = file_path.stat().st_size
 
             # Create the document record in the database
-            doc = await service.create_document_record(
+            storage_path = None
+            if settings.supabase_configured:
+                from app.services.supabase_client import upload_file_to_storage
+                storage_path = await asyncio.to_thread(upload_file_to_storage, str(file_path), doc_id, demo["filename"])
+                if not storage_path:
+                    raise RuntimeError("Could not persist demo original.")
+            await service.create_document_record(
                 original_filename=demo["filename"],
                 file_type="txt",
                 file_size=file_size,
+                storage_path=storage_path,
                 file_path=str(file_path),
                 doc_id=doc_id,
                 user_id=current_user.user_id,
             )
 
-            # Run the processing pipeline SEQUENTIALLY (not as parallel tasks).
-            # Previously asyncio.create_task() fired all 3 pipelines at once,
-            # causing 3 simultaneous embedding calls that spike over the 100 RPM
-            # free-tier limit. Sequential + 1 s delay keeps us well within limits.
-            import asyncio
-            await _process_document(
+            # Starlette runs these background tasks in order.
+            background_tasks.add_task(_process_document,
                 doc_id=doc_id,
                 file_path=str(file_path),
                 file_type="txt",
                 original_filename=demo["filename"],
-                storage_path=None,
+                storage_path=storage_path,
                 user_id=current_user.user_id,
             )
 
             seeded_docs.append(doc_id)
             logger.info(
-                "Demo document processed (%d/%d): %s -> %s",
+                "Demo document queued (%d/%d): %s -> %s",
                 demo_index + 1, len(DEMO_DOCUMENTS), demo["filename"], doc_id,
             )
-
-            # 1-second pause between demo documents to stay within Gemini RPM.
-            # Skip after the last document — no point waiting.
-            if demo_index < len(DEMO_DOCUMENTS) - 1:
-                await asyncio.sleep(1.0)
 
         except Exception as e:
             logger.error("Failed to seed demo document '%s' for user %s: %s", demo["filename"], current_user.user_id, e)
@@ -537,10 +550,14 @@ async def delete_account(
     # ── Import helpers ────────────────────────────────────────────────
     from app.services.supabase_client import get_supabase_client, delete_file_from_storage
 
+    admin_client = await asyncio.to_thread(get_supabase_client)
+    if not admin_client:
+        raise HTTPException(503, "Account management is unavailable.")
+
     # ── 1. Fetch all documents owned by this user BEFORE any deletion ──────────
     # We need file_path and storage_path before the rows are gone.
     doc_rows = await db.fetch_all(
-        "SELECT id, file_path, storage_path, original_filename FROM documents WHERE user_id = ?",
+        "SELECT id, file_type, file_path, storage_path, original_filename FROM documents WHERE user_id = ?",
         (current_user.user_id,),
     )
     logger.info(
@@ -553,7 +570,7 @@ async def delete_account(
         file_path = row.get("file_path")
         if file_path:
             try:
-                p = Path(file_path)
+                p = document_path(row["id"], row["file_type"])
                 if p.exists():
                     p.unlink()
                     logger.info("Deleted local file: %s", file_path)
@@ -563,9 +580,9 @@ async def delete_account(
     # ── 3. Delete Supabase Storage objects ─────────────────────────────────────
     for row in doc_rows:
         storage_path = row.get("storage_path")
-        if storage_path:
+        if storage_path and storage_path.split("/")[:-1] == [row["id"]]:
             try:
-                deleted = delete_file_from_storage(storage_path)
+                deleted = await asyncio.to_thread(delete_file_from_storage, storage_path)
                 if deleted:
                     logger.info("Deleted storage object: %s", storage_path)
                 else:
@@ -576,15 +593,15 @@ async def delete_account(
     # ── 4. Delete ChromaDB vector chunks for this user ─────────────────────────
     try:
         from app.routes.documents import _get_vector_store
-        vs = _get_vector_store()
+        vs = await asyncio.to_thread(_get_vector_store)
         # ChromaDB stores user_id in chunk metadata — delete all chunks belonging to this user
-        existing = vs.collection.get(
+        existing = await asyncio.to_thread(vs.collection.get,
             where={"user_id": current_user.user_id},
             include=[],
         )
         chunk_ids = existing.get("ids", [])
         if chunk_ids:
-            vs.collection.delete(ids=chunk_ids)
+            await asyncio.to_thread(vs.collection.delete, ids=chunk_ids)
             logger.info("Deleted %d ChromaDB vectors for user %s.", len(chunk_ids), current_user.user_id)
         else:
             logger.info("No ChromaDB vectors found for user %s.", current_user.user_id)
@@ -613,26 +630,8 @@ async def delete_account(
 
     # ── 7. Delete auth.users row (cascades → profiles, user_preferences) ───────
     # This MUST be last — it requires the service-role key.
-    if not settings.supabase_configured:
-        logger.error(
-            "Supabase not configured — cannot delete auth record for user %s. "
-            "Local data has been cleaned up but the auth row remains.", current_user.user_id,
-        )
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "Your local data has been deleted, but the authentication record "
-                "could not be removed because Supabase is not configured on this server."
-            ),
-        )
-
     try:
-        from supabase import create_client
-        admin_client = create_client(
-            settings.supabase_url,
-            settings.supabase_service_role_key,
-        )
-        admin_client.auth.admin.delete_user(current_user.user_id)
+        await asyncio.to_thread(admin_client.auth.admin.delete_user, current_user.user_id)
         logger.info("auth.users row deleted for user %s — account fully purged.", current_user.user_id)
     except Exception as e:
         logger.error("Failed to delete auth.users for user %s: %s", current_user.user_id, e)

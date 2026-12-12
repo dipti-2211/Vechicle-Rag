@@ -129,7 +129,7 @@ class ChatService:
                 (conv_id, title),
             )
 
-        logger.info("Created conversation: id=%s, title=%s, user=%s", conv_id, title, user_id or "anon")
+        logger.info("Created conversation %s", conv_id)
 
         conv = await self.get_conversation(conv_id)
         assert conv is not None, f"Conversation {conv_id} should exist after insert"
@@ -166,7 +166,7 @@ class ChatService:
             (title, now, conversation_id),
         )
 
-        logger.info("Updated conversation %s title to: %s", conversation_id, title)
+        logger.info("Updated conversation %s", conversation_id)
         return await self.get_conversation(conversation_id)
 
     async def delete_conversation(
@@ -315,6 +315,7 @@ class ChatService:
         self,
         message_id: str,
         rating: Optional[int],
+        user_id: str,
     ) -> Optional[MessageResponse]:
         """
         Set or clear a thumbs-up/down rating on an assistant message.
@@ -328,7 +329,7 @@ class ChatService:
         """
         # Verify message exists
         row = await self.db.fetch_one("SELECT * FROM messages WHERE id = ?", (message_id,))
-        if row is None:
+        if row is None or not await self.get_conversation(row['conversation_id'], user_id=user_id):
             return None
 
         await self.db.execute(
@@ -379,8 +380,11 @@ class ChatService:
                     "SELECT * FROM conversations WHERE user_id = ?", (user_id,)
                 )
                 conv_ids = {r["id"] for r in conv_rows}
-                all_msgs_raw = await self.db.fetch_all("SELECT * FROM messages")
-                all_msgs = [m for m in all_msgs_raw if m.get("conversation_id") in conv_ids]
+                all_msgs = []
+                for conv_id in conv_ids:
+                    all_msgs.extend(await self.db.fetch_all(
+                        "SELECT role, rating, sources FROM messages WHERE conversation_id = ?", (conv_id,)
+                    ))
             else:
                 all_msgs = await self.db.fetch_all("SELECT * FROM messages")
 

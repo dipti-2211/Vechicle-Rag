@@ -1,7 +1,8 @@
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useState, useEffect } from 'react'
 import { Routes, Route } from 'react-router-dom'
 import { AppLayout } from './layouts/AppLayout'
 import { LoadingSpinner } from './components/ui/Loading'
+import { useAuth } from './contexts/useAuth'
 import ProtectedRoute from './components/ProtectedRoute'
 
 // Code-split all page components — each page is loaded only when first visited.
@@ -17,9 +18,14 @@ const Signup    = lazy(() => import('./pages/Signup'))
 
 /** Full-page suspense fallback shown while a lazy page chunk loads */
 function PageLoading() {
+  const [delayed, setDelayed] = useState(false)
+  useEffect(() => {
+    const timer = setTimeout(() => setDelayed(true), 15000)
+    return () => clearTimeout(timer)
+  }, [])
   return (
     <div className="flex-1 flex items-center justify-center h-screen w-full bg-black">
-      <LoadingSpinner size={40} />
+      {delayed ? <button className="text-white" onClick={() => location.reload()}>Page is taking longer than expected. Reload</button> : <LoadingSpinner size={40} />}
     </div>
   )
 }
@@ -39,6 +45,7 @@ function PageLoading() {
  *   *           → 404 NotFound (full-screen, no AppLayout)
  */
 function App() {
+  const { user } = useAuth()
   return (
     <Routes>
       {/* ── Public pages — no auth required ── */}
@@ -68,45 +75,35 @@ function App() {
       />
 
       {/* ── Protected app pages — require authentication ── */}
-      <Route element={<AppLayout />}>
+      <Route element={<ProtectedRoute><AppLayout key={user?.id} /></ProtectedRoute>}>
         <Route
           path="/dashboard"
           element={
-            <ProtectedRoute>
-              <Suspense fallback={<PageLoading />}><Dashboard /></Suspense>
-            </ProtectedRoute>
+            <Suspense fallback={<PageLoading />}><Dashboard /></Suspense>
           }
         />
         <Route
           path="/chat"
           element={
-            <ProtectedRoute>
-              <Suspense fallback={<PageLoading />}><Chat /></Suspense>
-            </ProtectedRoute>
+            <Suspense fallback={<PageLoading />}><Chat /></Suspense>
           }
         />
         <Route
           path="/documents"
           element={
-            <ProtectedRoute>
-              <Suspense fallback={<PageLoading />}><Documents /></Suspense>
-            </ProtectedRoute>
+            <Suspense fallback={<PageLoading />}><Documents /></Suspense>
           }
         />
         <Route
           path="/upload"
           element={
-            <ProtectedRoute>
-              <Suspense fallback={<PageLoading />}><Upload /></Suspense>
-            </ProtectedRoute>
+            <Suspense fallback={<PageLoading />}><Upload /></Suspense>
           }
         />
         <Route
           path="/settings"
           element={
-            <ProtectedRoute>
-              <Suspense fallback={<PageLoading />}><Settings /></Suspense>
-            </ProtectedRoute>
+            <Suspense fallback={<PageLoading />}><Settings /></Suspense>
           }
         />
       </Route>

@@ -15,7 +15,10 @@ Configures:
 
 import asyncio
 import logging
-import traceback
+import uuid
+import random
+from time import monotonic
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,26 +33,16 @@ from app.models.schemas import HealthResponse
 from app.routes import documents as document_routes
 from app.routes import chat as chat_routes
 from app.routes import auth as auth_routes
-from app.services.document_service import DocumentService
-from app.utils.logging import setup_logging, get_logger
+from app.services.document_service import DocumentService, document_path
+from app.utils.logging import setup_logging, get_logger, request_id_context
 
 logger = get_logger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    """
-    Application lifespan: startup → yield → shutdown.
-
-    Startup order:
-      1. Logging
-      2. Database (Supabase PostgREST or SQLite)
-      3. Supabase Storage warmup
-      4. VectorStore / embedding model
-      5. ChromaDB rebuild from persistent chunks (if collection is empty)
-    """
+async def ready_backend(app: FastAPI):
+    """Probe storage once and recover interrupted uploads after startup."""
     settings = get_settings()
-    setup_logging(debug=settings.debug)
 
     logger.info(
         "Starting %s v%s [env=%s]",
@@ -65,72 +58,35 @@ async def lifespan(app: FastAPI):
     if settings.supabase_configured:
         logger.info("Supabase configured — connecting via PostgREST...")
         try:
-            from supabase import create_client
+            from app.services.supabase_client import get_supabase_client
             from app.models.supabase_database import init_supabase_database_sync
 
-            sb_client = create_client(
-                settings.supabase_url,
-                settings.supabase_service_role_key,
-            )
-
-            # ── Connectivity probe ─────────────────────────────────────
-            # Do a lightweight real request to catch invalid keys immediately
-            # (create_client is lazy and doesn't validate the key itself).
-            loop = asyncio.get_running_loop()
-            probe_result = await loop.run_in_executor(
-                None,
-                lambda: sb_client.table("documents").select("id").limit(1).execute()
-            )
-            logger.info("✅ Supabase probe succeeded (%d rows).", len(probe_result.data))
-
+            sb_client = await asyncio.to_thread(get_supabase_client)
+            def probe_schema():
+                # Probe the columns used by the authenticated request path before accepting traffic.
+                for table, columns in (("documents", "id,user_id,storage_path"), ("document_chunks", "id,metadata"),
+                                       ("chat_requests", "user_id,request_id"), ("messages", "id"),
+                                       ("conversations", "id,user_id")):
+                    sb_client.table(table).select(columns).limit(1).execute()
+                sb_client.storage.get_bucket(settings.supabase_storage_bucket)
+            await asyncio.wait_for(asyncio.to_thread(probe_schema), timeout=20)
             sb_db = init_supabase_database_sync(sb_client)
             await sb_db.connect()
             set_database(sb_db)
-            logger.info("✅ Supabase PostgREST database ready.")
+            logger.info("supabase_ready")
 
-        except Exception as db_err:
-            err_str = str(db_err)
-            if "Invalid API key" in err_str or "401" in err_str or "Unauthorized" in err_str:
-                logger.error(
-                    "⚠️  Supabase API key rejected — falling back to SQLite.\n"
-                    "   Check SUPABASE_SERVICE_ROLE_KEY is the legacy 'service_role' JWT (eyJ...), "
-                    "not the new 'sb_secret_...' format.\n"
-                    "   Get it from: Supabase Dashboard → Settings → API Keys → "
-                    "Legacy anon, service_role API keys tab.\n"
-                    "   Error: %s", err_str
-                )
-            else:
-                logger.error("Supabase DB init failed: %s — falling back to SQLite", db_err)
-            Path(settings.database_path).parent.mkdir(parents=True, exist_ok=True)
-            await init_database(settings.database_path)
-            logger.info("SQLite fallback initialized: %s", settings.database_path)
-    else:
-        logger.info("Supabase not configured — using SQLite (local dev mode).")
+        except Exception:
+            raise RuntimeError("Supabase startup probe failed.") from None
+    elif settings.allow_local_sqlite and settings.app_env.lower() == "development":
         Path(settings.database_path).parent.mkdir(parents=True, exist_ok=True)
         await init_database(settings.database_path)
         logger.info("SQLite initialized: %s", settings.database_path)
 
-    # ── Validate required env vars ────────────────────────────────────
-    if not settings.gemini_api_key:
-        logger.critical(
-            "⚠️  GEMINI_API_KEY is not set — chat/RAG features will NOT work."
-        )
     else:
-        logger.info("✅ GEMINI_API_KEY is set.")
+        raise RuntimeError("Supabase is required. Local SQLite requires explicit development configuration.")
 
-    # ── Supabase Storage client warmup ────────────────────────────────
-    if settings.supabase_configured:
-        try:
-            from app.services.supabase_client import get_supabase_client
-            sc = get_supabase_client()
-            if sc:
-                logger.info(
-                    "✅ Supabase Storage client ready (bucket: %s).",
-                    settings.supabase_storage_bucket,
-                )
-        except Exception as sc_err:
-            logger.warning("Supabase Storage warmup: %s", sc_err)
-
+    logger.info("model_configuration", extra={"extra_data": {"generation": settings.gemini_llm_model,
+                "embedding": settings.gemini_embedding_model, "dimensions": settings.gemini_embedding_dimensions}})
     # ── Startup recovery: handle documents stuck in 'processing' ─────
     # On Render free-tier, background tasks are lost when the instance sleeps/restarts.
     # On startup, we find any stuck 'processing' docs and either retry or mark as error.
@@ -140,6 +96,7 @@ async def lifespan(app: FastAPI):
     # Documents are processed SEQUENTIALLY (not in parallel) with a delay between each
     # to avoid triggering the Gemini embedding-quota rate-limit cascade that occurs when
     # multiple documents fire simultaneous embedding API calls at startup.
+    recovery_task = None
     try:
         db = get_database()
         stuck_rows = await db.fetch_all(
@@ -165,11 +122,24 @@ async def lifespan(app: FastAPI):
                 from app.routes.documents import _process_document
                 for row in rows:
                     doc_id = row["id"]
-                    file_path = row.get("file_path", "")
+                    try:
+                        file_path = str(document_path(doc_id, row["file_type"]))
+                    except ValueError:
+                        logger.warning("invalid_recovery_reference")
+                        continue
                     original_filename = row.get("original_filename", "unknown")
                     file_type = row.get("file_type", "")
 
-                    if file_path and Path(file_path).exists():
+                    if not row.get("user_id"):
+                        continue
+                    if file_path and not Path(file_path).is_file() and row.get("storage_path"):
+                        from app.services.supabase_client import restore_original
+                        try:
+                            await asyncio.to_thread(restore_original, doc_id, row["storage_path"], file_path)
+                        except Exception:
+                            logger.warning("Original unavailable for recovery: %s", doc_id)
+                            continue
+                    if file_path and Path(file_path).is_file():
                         # File is on disk — re-process and await completion
                         logger.info(
                             "Recovery: re-processing document %s (%s)...",
@@ -206,7 +176,7 @@ async def lifespan(app: FastAPI):
                             ),
                         )
 
-            asyncio.create_task(_sequential_recovery(stuck_rows, service))
+            recovery_task = asyncio.create_task(_sequential_recovery(stuck_rows, service))
 
     except Exception as recovery_err:
         logger.error("Startup recovery failed: %s", recovery_err)
@@ -214,8 +184,50 @@ async def lifespan(app: FastAPI):
     yield
 
     # ── Shutdown ─────────────────────────────────────────────────────
+    if recovery_task:
+        recovery_task.cancel()
+        await asyncio.gather(recovery_task, return_exceptions=True)
     await close_database()
     logger.info("Shutting down %s", settings.app_name)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    setup_logging(debug=settings.debug)
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=4))
+    app.state.ready = False
+    if not settings.is_production or not settings.supabase_configured:
+        async with ready_backend(app):
+            app.state.ready = True
+            yield
+            app.state.ready = False
+        return
+
+    stop = asyncio.Event()
+    async def connect():
+        attempt = 0
+        while not stop.is_set():
+            try:
+                async with ready_backend(app):
+                    app.state.ready = True
+                    await stop.wait()
+                    return
+            except Exception as exc:
+                attempt += 1
+                logger.warning('startup_retry', extra={'extra_data': {'attempt': attempt, 'cause': type(exc).__name__}})
+                await asyncio.sleep(min(30, 2**min(attempt, 5)) + random.random())
+            finally:
+                app.state.ready = False
+
+    task = asyncio.create_task(connect())
+    try:
+        yield
+    finally:
+        stop.set()
+        if not app.state.ready:
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def create_app() -> FastAPI:
@@ -276,7 +288,7 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(500)
     async def internal_error_handler(request: Request, exc):
-        logger.error("Internal server error: %s\n%s", exc, traceback.format_exc())
+        logger.error("Internal server error: %s", type(exc).__name__)
         return JSONResponse(
             status_code=500,
             content={
@@ -288,15 +300,51 @@ def create_app() -> FastAPI:
 
     # ── Health Check ─────────────────────────────────────────────────
 
+    @app.middleware("http")
+    async def log_request(request, call_next):
+        request_id = uuid.uuid4().hex
+        context_token = request_id_context.set(request_id)
+        started = monotonic()
+        status = 500
+        try:
+            if request.url.path.startswith("/api/") and not app.state.ready and request.method != "OPTIONS":
+                response = JSONResponse({"detail": "Backend is starting. Please retry."}, status_code=503,
+                                        headers={"Retry-After": "5"})
+                origin = request.headers.get("origin")
+                if origin in settings.cors_origins:
+                    response.headers["Access-Control-Allow-Origin"] = origin
+                    response.headers["Vary"] = "Origin"
+            else:
+                try:
+                    response = await call_next(request)
+                except Exception as exc:
+                    logger.error("request_failed", extra={"extra_data": {"cause": type(exc).__name__}})
+                    response = JSONResponse({"detail": "An unexpected error occurred."}, status_code=500)
+            status = response.status_code
+            response.headers["X-Request-ID"] = request_id
+            return response
+        finally:
+            logger.info("http_response", extra={"extra_data": {"request_id": request_id, "status": status,
+                        "route": getattr(request.scope.get("route"), "path", "unknown"),
+                        "duration_ms": round((monotonic()-started)*1000)}})
+            request_id_context.reset(context_token)
+
+    @app.get("/ping", tags=["System"])
+    async def ping():
+        return {"status": "alive"}
+
     @app.get("/health", tags=["System"], response_model=HealthResponse)
     async def health_check() -> HealthResponse:
         """Health check endpoint. Used by Render to verify the service is alive."""
         try:
             db = get_database()
-            doc_service = DocumentService(db)
-            doc_count = await doc_service.get_document_count()
+            if not app.state.ready or not settings.gemini_api_key:
+                raise ValueError("Gemini configuration missing")
+            result = await asyncio.wait_for(db.fetch_one("SELECT COUNT(*) as count FROM documents"), 6)
+            doc_count = result["count"]
         except Exception:
-            doc_count = 0
+            logger.warning("readiness_failed")
+            return JSONResponse({"status": "unavailable"}, status_code=503)
 
         return HealthResponse(
             status="healthy",
